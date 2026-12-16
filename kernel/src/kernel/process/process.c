@@ -1,11 +1,12 @@
+#include <arch/x86/i386/mmu/physicalmemorymanager.h>
+#include <kernel/libk/stdlib.h>
 #include <kernel/process/process.h>
+#include <kernel/scheduler/scheduler.h>
+#include <kernel/thread/thread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
-#include "arch/x86/i386/mmu/physicalmemorymanager.h"
-#include "kernel/libk/stdlib.h"
-#include "kernel/scheduler/scheduler.h"
-#include "kernel/thread/thread.h"
 
 static Process* processList = NULL;
 static Process* kernelProcess = NULL;
@@ -113,10 +114,137 @@ void processExit(Process* process, uint8_t code) {
         process = processGetCurrent();
 
     asm volatile("cli");
+
+    process->exitCode = code;
+    process->state = PROCESS_ZOMBIE;
+
+    Process* child = process->children;
+
+    while (child) {
+        child->parent = kernelProcess;
+        child->parentPid = kernelProcess->pid;
+        child = child->sibling;
+    }
+
+    if (process->children) {
+        Process* last = process->children;
+
+        while (last->sibling) {
+            last = last->sibling;
+        }
+
+        last->sibling = kernelProcess->children;
+        kernelProcess->children = process->children;
+        process->children = NULL;
+    }
+
+    if (process->parent) {
+        process->parent->state = PROCESS_RUNNING;
+
+        if (process->parent->mainThread)
+            process->parent->mainThread->state = THREAD_RUNNABLE;
+    }
+
+    if (process->mainThread)
+        process->mainThread->state = THREAD_EXITED;
+
+    asm volatile("sti");
+
+    schedulerExitCurrent();
 }
 
-pid_t processWaitPid(Process* process, pid_t pid, int* status, int options);
-void processReap(Process* process);
-Process* processGetCurrent(void);
-Process* processFindByPid(pid_t pid);
-pid_t processAllocPid(void);
+pid_t processWaitPid(Process* process, pid_t pid, int* status, int options) {
+    if (!process)
+        process = processGetCurrent();
+
+    for (;;) {
+        asm volatile("cli");
+
+        Process* child = process->children;
+        Process* prev = NULL;
+
+        while (child) {
+            bool match = (pid == -1) || (child->pid == pid);
+
+            if (match && child->state == PROCESS_ZOMBIE) {
+                if (status)
+                    *status = child->exitCode;
+
+                pid_t childPid = child->pid;
+
+                if (prev)
+                    prev->sibling = child->sibling;
+                else
+                    process->sibling = child->sibling;
+
+                asm volatile("sti");
+
+                processReap(child);
+
+                return childPid;
+            }
+
+            prev = child;
+            child = child->sibling;
+        }
+
+        if (options & 1) {
+            asm volatile("sti");
+            return 0;
+        }
+
+        process->state = PROCESS_SLEEPING;
+        Thread* t = getCurrentThread();
+
+        if (t)
+            t->state = THREAD_SLEEPING;
+
+        asm volatile("sti");
+
+        schedulerYield();
+
+        if (t)
+            t->state = THREAD_RUNNABLE;
+    }
+}
+
+void processReap(Process* process) {
+    asm volatile("sti");
+
+    Process** pProcess = &processList;
+
+    while (*pProcess) {
+        if (*pProcess == process) {
+            *pProcess = process->next;
+            break;
+        }
+        pProcess = &(*pProcess)->next;
+    }
+
+    if (process->mainThread) {
+        schedulerRemoveThread(process->mainThread);
+        destroyThread(process->mainThread);
+    }
+
+    pageDirectoryDestroy(process->pageDirectory);
+    kfree(process);
+
+    asm volatile("sti");
+}
+
+Process* processGetCurrent(void) {
+    Thread* t = getCurrentThread();
+
+    return t ? t->process : kernelProcess;
+}
+
+Process* processFindByPid(pid_t pid) {
+    for (Process* p = processList; p; p = p->next) {
+        if (p->pid == pid)
+            return p;
+    }
+
+    return NULL;
+}
+
+pid_t processAllocPid(void) { return nextPid++; }

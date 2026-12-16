@@ -5,6 +5,7 @@
 #include <arch/x86/i386/mmu/paging.h>
 #include <arch/x86/i386/mmu/physicalmemorymanager.h>
 #include <arch/x86/i386/mmu/virtualmemorymanager.h>
+#include <stdint.h>
 
 uint32_t pageDirectory[1024] __attribute__((aligned(4096)));
 uint32_t kernelPageTable[1024] __attribute__((aligned(4096)));
@@ -97,4 +98,41 @@ physical_addr_t getPhysicalAddress(uint32_t virtualAddress) {
     uint32_t offset = virtualAddress & 0xFFF;
 
     return frame + offset;
+}
+
+physical_addr_t getCurrentPageDirectory(void) {
+    physical_addr_t cr3;
+
+    asm volatile("mov %%cr3, %0" : "=r"(cr3));
+
+    return cr3;
+}
+
+void pageDirectorySwitch(physical_addr_t pdPhys) { loadPageDirectory((uint32_t*) pdPhys); }
+
+physical_addr_t pageDirectoryCopy(physical_addr_t srcPdPhys) {
+    physical_addr_t dstPdPhys = kallocFrame();
+
+    if (dstPdPhys == ERROR)
+        return ERROR;
+
+    mapPage(TEMP_PD_VIRT, dstPdPhys, PAGE_WRITE);
+
+    uint32_t* dstPd = (uint32_t*) TEMP_PD_VIRT;
+}
+
+void pageDirectoryDestroy(physical_addr_t pdPhys) {
+    mapPage(TEMP_PD_VIRT, pdPhys, PAGE_WRITE);
+    uint32_t* pd = (uint32_t*) TEMP_PD_VIRT;
+    int kernelStarrt = KERNEL_VMA >> 22;
+
+    for (int i = 0; i < kernelStarrt; i++) {
+        if (pd[i] & PAGE_PRESENT) {
+            physical_addr_t ptPhys = pd[i] & ~0xFFF;
+            kfreeFrame(ptPhys);
+        }
+    }
+
+    unmapPage(TEMP_PD_VIRT);
+    kfreeFrame(pdPhys);
 }

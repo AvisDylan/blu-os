@@ -131,6 +131,6 @@ void kernelMain(uint32_t magic, uint32_t mbiAddress) {
         //     lastPrint = currentTimeSecond;
         // }
 
-        // asm volatile("hlt");
+        asm volatile("hlt");
     }
 }
